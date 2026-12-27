@@ -137,13 +137,28 @@
         return null;
     }
 
+    /**
+     * The player laid out over the whole screen, if one is on screen.
+     *
+     * Leaving a film with Back hides its page but leaves the player marked
+     * fullscreen, so the class alone proves nothing: matching the hidden
+     * player left no candidates at all on every other page.
+     */
+    function activeFullscreen() {
+        for (const el of document.querySelectorAll('.css-fullscreen')) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) return el;
+        }
+        return null;
+    }
+
     function candidates() {
         // Anything covering the page -- a fullscreen player, an open dialog
         // -- leaves what is behind it perfectly laid out and perfectly
         // focusable. Without confining the search the selection wanders off
         // onto the navbar or the grid underneath, where it is invisible and
         // appears to do nothing at all.
-        const root = document.querySelector('.css-fullscreen')
+        const root = activeFullscreen()
             || activeTrap()
             || document.fullscreenElement
             || document;

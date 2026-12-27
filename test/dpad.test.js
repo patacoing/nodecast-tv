@@ -881,3 +881,23 @@ describe('a carousel keeps its selection', () => {
     press(w, 'ArrowDown');
     check('down reaches the row below', id(w), 'b1');
 });
+
+describe('leaving a film that was fullscreen', () => {
+    it('does not confine the selection to the hidden player', () => {
+        // Back hides the page without taking .css-fullscreen off, and the
+        // search results could then not be reached from the search box.
+        const w = build(`
+          <div id="page-watch" class="page ">
+            <section class="css-fullscreen"><button id="watch-play-pause"></button></section>
+          </div>
+          <div id="page-movies" class="page active">
+            <input type="text" id="movies-search" data-rect="151,82,170,33">
+            <div class="horizontal-scroll">
+              <div class="movie-card" id="first" data-rect="43,211,135,259"></div>
+            </div>
+          </div>`);
+        w.document.getElementById('movies-search').focus();
+        press(w, 'ArrowDown');
+        assert.equal(id(w), 'first');
+    });
+});
