@@ -14,6 +14,7 @@
 
 const { spawn } = require('child_process');
 const { hlsInputArgs } = require('./hlsInput');
+const filmWindow = require('./filmWindow');
 const path = require('path');
 const fs = require('fs').promises;
 const crypto = require('crypto');
@@ -45,6 +46,7 @@ const LIVE_RESTART_SETTLE_MS = 30000;
 const ORPHAN_GRACE_MS = 60000;
 
 const SEGMENT_DURATION = 4; // seconds per HLS segment
+const STORAGE_CHECK_MS = 1000;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // Check every 5 minutes
 
 /**
@@ -90,6 +92,13 @@ class TranscodeSession extends EventEmitter {
         this.restartTimer = null;
         this.restartCount = 0;
         this.processStartedAt = 0;
+
+        // Film window state, see filmWindow.js.
+        this.storageTimer = null;
+        this.checkingStorage = false;
+        this.paused = false;
+        this.lastRequested = null;  // index of the last segment asked for
+        this.keepFrom = 0;          // everything before it was deleted
         this.options = {
             ffmpegPath: options.ffmpegPath || 'ffmpeg',
             userAgent: options.userAgent || 'Mozilla/5.0',
@@ -139,6 +148,8 @@ class TranscodeSession extends EventEmitter {
             });
 
             this.status = 'running';
+            this.paused = false;
+            this.watchStorage();
 
             // Handle stdout (should be empty for file output)
             this.process.stdout.on('data', (data) => {
@@ -166,6 +177,7 @@ class TranscodeSession extends EventEmitter {
             // Handle process exit
             this.process.on('exit', (code) => {
                 this.process = null;
+                this.unwatchStorage();
                 transcodeSessions.add(-1);
 
                 // ffmpeg reports success when a live input simply stops
@@ -214,6 +226,88 @@ class TranscodeSession extends EventEmitter {
             this.status = 'error';
             this.error = err.message;
             throw err;
+        }
+    }
+
+    watchStorage() {
+        this.unwatchStorage();
+        this.storageTimer = setInterval(() => {
+            this.manageStorage().catch(err =>
+                log.error(`[TranscodeSession ${this.id}] Storage check failed:`, err));
+        }, STORAGE_CHECK_MS);
+        this.storageTimer.unref?.();
+    }
+
+    unwatchStorage() {
+        clearInterval(this.storageTimer);
+        this.storageTimer = null;
+    }
+
+    async freeBytes() {
+        try {
+            const s = await fs.statfs(this.dir);
+            return s.bsize * s.bavail;
+        } catch {
+            return Infinity;
+        }
+    }
+
+    /**
+     * Keep the session within what the disk can hold. Runs every second
+     * while ffmpeg does.
+     */
+    async manageStorage() {
+        if (this.checkingStorage || !this.process || this.retired || this.stopping) return;
+        this.checkingStorage = true;
+        try {
+            const freeBytes = await this.freeBytes();
+            const playlist = await fs.readFile(this.playlistPath, 'utf8').catch(() => '');
+            const decision = filmWindow.plan({
+                segments: filmWindow.parseSegments(playlist),
+                lastRequested: this.lastRequested,
+                freeBytes
+            });
+            if (!this.process || this.retired || this.stopping) return;
+
+            if (decision.critical) {
+                log.error(`[TranscodeSession ${this.id}] Disk nearly full`
+                    + ` (${Math.round(freeBytes / 1024 ** 2)} MB left), stopping`);
+                this.stop();
+                this.status = 'error';
+                this.error = 'Disk nearly full';
+                return;
+            }
+            // ffmpeg already keeps a live channel to a sliding window.
+            if (this.options.isLive) return;
+
+            if (decision.pause !== null) this.setPaused(decision.pause, decision.low);
+            await this.dropWatched(decision.keepFrom);
+        } finally {
+            this.checkingStorage = false;
+        }
+    }
+
+    /** Suspend ffmpeg, or let it carry on where it was. */
+    setPaused(paused, lowDisk = false) {
+        if (paused === this.paused || !this.process) return;
+        if (process.platform === 'win32') return;   // no SIGSTOP there
+        if (!this.process.kill(paused ? 'SIGSTOP' : 'SIGCONT')) return;
+        this.paused = paused;
+        if (paused && lowDisk) {
+            log.warn(`[TranscodeSession ${this.id}] Low disk space, FFmpeg paused`);
+        } else {
+            log.debug(`[TranscodeSession ${this.id}] FFmpeg ${paused ? 'paused' : 'resumed'}`);
+        }
+    }
+
+    async dropWatched(keepFrom) {
+        if (keepFrom <= this.keepFrom) return;
+        // Moved first, so the playlist stops listing them before they go.
+        const from = this.keepFrom;
+        this.keepFrom = keepFrom;
+        for (let i = from; i < keepFrom; i++) {
+            const name = `seg${String(i).padStart(4, '0')}.ts`;
+            await fs.rm(path.join(this.dir, name), { force: true });
         }
     }
 
@@ -350,12 +444,15 @@ class TranscodeSession extends EventEmitter {
             '-reconnect_delay_max', '10'
         );
 
-        args.push(...hlsInputArgs(this.url), '-i', this.url);
-
-        // Add seek offset if specified (as output option to avoid Range requests)
+        // Seeking on the input jumps there with a Range request. On the
+        // output ffmpeg reads and discards everything before it: 15 GB to
+        // resume a 36 GB film an hour in. Copied video can only start on a
+        // keyframe, so the audio is told to start there too.
         if (this.options.seekOffset > 0) {
+            if (videoMode === 'copy') args.push('-noaccurate_seek');
             args.push('-ss', String(this.options.seekOffset));
         }
+        args.push(...hlsInputArgs(this.url), '-i', this.url);
 
         // Map streams
         args.push('-map', '0:v:0');
@@ -421,8 +518,7 @@ class TranscodeSession extends EventEmitter {
         // that fall off deleted so an evening's viewing does not fill the
         // disk, and no ENDLIST -- the player has to keep polling across a
         // reconnection rather than decide the channel is over. A film is
-        // the opposite and keeps every segment, since someone may seek
-        // back to the beginning.
+        // listed whole, and manageStorage() deletes what was watched.
         const live = !!this.options.isLive;
         // A reconnected ffmpeg is a new timeline: it refetches the channel
         // at whatever the live edge is now and numbers its own timestamps
@@ -697,11 +793,14 @@ class TranscodeSession extends EventEmitter {
      */
     stop() {
         this.stopping = true;
+        this.unwatchStorage();
         clearTimeout(this.restartTimer);
         this.restartTimer = null;
         if (this.process) {
             log.info(`[TranscodeSession ${this.id}] Stopping FFmpeg process`);
             this.process.kill('SIGTERM');
+            // A suspended process only sees the SIGTERM once it runs again.
+            if (this.paused) this.process.kill('SIGCONT');
             // Force kill after 2 seconds if still running
             setTimeout(() => {
                 if (this.process) {
@@ -753,7 +852,8 @@ class TranscodeSession extends EventEmitter {
     async getPlaylist() {
         this.touch();
         try {
-            return await fs.readFile(this.playlistPath, 'utf8');
+            const playlist = await fs.readFile(this.playlistPath, 'utf8');
+            return filmWindow.trimPlaylist(playlist, this.keepFrom);
         } catch (err) {
             return null;
         }
@@ -767,6 +867,7 @@ class TranscodeSession extends EventEmitter {
         const segmentPath = path.join(this.dir, segmentName);
         try {
             await fs.access(segmentPath);
+            this.lastRequested = filmWindow.segmentIndex(segmentName);
             return segmentPath;
         } catch {
             return null;
@@ -866,7 +967,7 @@ function getSession(sessionId) {
  * picture had the same hole -- it asks for a lower maxResolution, and a
  * session already running at 1080p would be handed back unchanged.
  */
-const REUSE_KEYS = ['isLive', 'maxResolution', 'videoMode', 'videoCodec',
+const REUSE_KEYS = ['isLive', 'seekOffset', 'maxResolution', 'videoMode', 'videoCodec',
                     'audioCodec', 'audioChannels'];
 
 function sameOptions(session, options) {
@@ -888,6 +989,7 @@ async function getOrCreateSession(url, options = {}) {
     // Check for existing session with same URL
     for (const session of sessions.values()) {
         if (session.url === url && session.status === 'running'
+            && !session.keepFrom    // its beginning is gone
             && sameOptions(session, options)) {
             session.touch();
             return session;

@@ -97,6 +97,14 @@ class WatchPage {
         // Duration from probe (used when video.duration is Infinity during HLS transcoding)
         this.probeDuration = null;
 
+        // A transcode session starts wherever it was asked to, and its own
+        // clock starts at zero there. Everything shown or saved is counted
+        // from the start of the film: see position().
+        this.sessionOffset = 0;
+        this.sessionOptions = null;
+        this.pendingSeek = null;
+        this.seekTimer = null;
+
         this.init();
     }
 
@@ -360,6 +368,8 @@ class WatchPage {
      * Start a HLS transcode session
      */
     async startTranscodeSession(url, options = {}) {
+        this.sessionOffset = 0;
+        this.sessionOptions = options;
         try {
             console.log('[WatchPage] Starting HLS transcode session...', options);
             const res = await fetch('/api/transcode/session', {
@@ -374,6 +384,7 @@ class WatchPage {
             if (!res.ok) throw new Error('Failed to start session');
             const session = await res.json();
             this.currentSessionId = session.sessionId;
+            this.sessionOffset = session.seekOffset || 0;
             return session.playlistUrl;
         } catch (err) {
             console.error('[WatchPage] Session start failed:', err);
@@ -448,6 +459,7 @@ class WatchPage {
 
         // Stop any existing playback
         this.stop();
+        this.probeDuration = null;
 
         // Show loading spinner
         this.showLoading();
@@ -481,8 +493,14 @@ class WatchPage {
             // and the subtitle tracks come from; it just no longer holds up
             // the picture. Without a stored answer it is awaited as before.
             let info;
-            if (content.playback && !settings.upscaleEnabled) {
-                info = content.playback;
+            // this.content, not content: loadVideo takes only a url, and
+            // the item it belongs to is the one play() stored. Reading a
+            // bare `content` here threw a ReferenceError that nothing
+            // caught, so the film never loaded -- invisible for four
+            // months because the branch only runs with autoTranscode on,
+            // and it was off.
+            if (this.content?.playback && !settings.upscaleEnabled) {
+                info = this.content.playback;
                 console.log(`[WatchPage] Auto: codecs known up front (${info.video}/${info.audio})`);
                 probe().then(full => this.applyProbeInfo(full))
                     .catch(err => console.warn('[WatchPage] Background probe failed:', err.message));
@@ -632,6 +650,9 @@ class WatchPage {
             maxMaxBufferLength: 60,
             startLevel: -1,
             enableWorker: true,
+            // A film still being converted has no end marker, so hls.js
+            // takes it for a live channel and would join it near its end.
+            ...(url.startsWith('/api/transcode/') ? { startPosition: 0 } : {}),
         });
 
         this.hls.loadSource(url);
@@ -681,7 +702,10 @@ class WatchPage {
         this.saveProgress();
 
         // Cleanup transcode session if exists
+        clearTimeout(this.seekTimer);
+        this.pendingSeek = null;
         this.stopTranscodeSession();
+        this.sessionOffset = 0;
         this.updateTranscodeStatus('hidden');
 
         // Hide quality badge
@@ -713,26 +737,79 @@ class WatchPage {
         }
     }
 
+    /** Where we are in the film, whatever the session started at. */
+    position() {
+        if (this.pendingSeek !== null) return this.pendingSeek;
+        return (this.video?.currentTime || 0) + this.sessionOffset;
+    }
+
     getEffectiveDuration() {
+        // During a session the element only knows how much was converted.
+        if (this.currentSessionId && this.probeDuration) return this.probeDuration;
         if (this.video) {
             const d = this.video.duration;
-            if (isFinite(d) && d > 0) return d;
+            if (isFinite(d) && d > 0) return d + this.sessionOffset;
         }
         return this.probeDuration || 0;
     }
 
     skip(seconds) {
-        if (this.video) {
-            const dur = this.getEffectiveDuration();
-            this.video.currentTime = Math.max(0, Math.min(this.video.currentTime + seconds, dur));
-        }
+        if (this.video) this.seekTo(this.position() + seconds);
     }
 
     seek(percent) {
         const dur = this.getEffectiveDuration();
-        if (this.video && dur > 0) {
-            this.video.currentTime = (percent / 100) * dur;
+        if (this.video && dur > 0) this.seekTo((percent / 100) * dur);
+    }
+
+    /**
+     * Go to a point in the film. The server only holds a window of it
+     * around the viewer; anywhere else needs a session started there.
+     */
+    seekTo(seconds) {
+        const dur = this.getEffectiveDuration();
+        const target = Math.max(0, dur ? Math.min(seconds, dur) : seconds);
+        clearTimeout(this.seekTimer);
+
+        if (!this.currentSessionId && this.pendingSeek === null) {
+            this.video.currentTime = target;
+            return;
         }
+
+        const local = target - this.sessionOffset;
+        const ranges = this.video.seekable;
+        const last = ranges.length - 1;
+        if (this.currentSessionId && last >= 0
+            && local >= ranges.start(0) && local <= ranges.end(last)) {
+            this.pendingSeek = null;
+            this.video.currentTime = local;
+            return;
+        }
+
+        // Dragging the bar or holding a key asks many times over: wait for
+        // it to settle before starting ffmpeg.
+        this.pendingSeek = target;
+        this.updateProgress();
+        this.seekTimer = setTimeout(() => this.restartSessionAt(target), 600);
+    }
+
+    async restartSessionAt(target) {
+        const url = this.currentUrl;
+        console.log(`[WatchPage] Restarting the session at ${Math.round(target)}s`);
+        this.showLoading();
+        this.stopTranscodeSession();
+        const playlistUrl = await this.startTranscodeSession(url, {
+            ...this.sessionOptions,
+            seekOffset: Math.floor(target)
+        });
+
+        // Another film, or another seek, while ffmpeg was starting.
+        if (this.currentUrl !== url || this.pendingSeek !== target) {
+            this.stopTranscodeSession();
+            return;
+        }
+        this.playHls(playlistUrl);
+        this.pendingSeek = null;
     }
 
     toggleMute() {
@@ -849,17 +926,17 @@ class WatchPage {
         const dur = this.getEffectiveDuration();
         if (!dur) return;
 
-        const percent = (this.video.currentTime / dur) * 100;
-        this.progressSlider.value = percent;
-        this.timeCurrent.textContent = this.formatTime(this.video.currentTime);
+        const position = this.position();
+        this.progressSlider.value = (position / dur) * 100;
+        this.timeCurrent.textContent = this.formatTime(position);
         if (this.timeTotal) this.timeTotal.textContent = this.formatTime(dur);
 
         // Show "Up Next" panel early for series (like streaming services do during credits)
         // Only show if auto-play next episode is enabled
         const autoPlayEnabled = this.app?.player?.settings?.autoPlayNextEpisode;
         if (autoPlayEnabled && this.contentType === 'series' && this.seriesInfo && !this.nextEpisodeShowing && !this.nextEpisodeDismissed) {
-            const duration = this.video.duration;
-            const currentTime = this.video.currentTime;
+            const duration = dur;
+            const currentTime = position;
 
             // Only proceed if we have reliable duration data
             if (isFinite(duration) && duration >= 180 && currentTime >= 120) {
@@ -879,12 +956,14 @@ class WatchPage {
 
     updateDurationDisplay() {
         if (!this.video) return;
+        // Only what was converted so far, not the length of the film.
+        if (this.currentSessionId && this.probeDuration) return;
         const duration = this.video.duration;
         if (isFinite(duration) && duration > 0) {
             if (this.durationEl) this.durationEl.textContent = this.formatTime(duration);
             if (this.timeTotal) this.timeTotal.textContent = this.formatTime(duration);
             // Promote to probeDuration so seek/skip use the real value
-            this.probeDuration = duration;
+            if (!this.currentSessionId) this.probeDuration = duration;
         }
     }
 
@@ -901,8 +980,10 @@ class WatchPage {
         // Update duration display immediately if already known
         this.updateDurationDisplay();
 
-        // Handle resumption
-        if (this.resumeTime > 0 && this.video) {
+        // Handle resumption. A session already starts at the resume point.
+        if (this.currentSessionId) {
+            this.resumeTime = 0;
+        } else if (this.resumeTime > 0 && this.video) {
             const duration = this.video.duration;
             // Only resume if not near the end (95%)
             if (!duration || this.resumeTime < duration * 0.95) {
@@ -1513,8 +1594,10 @@ class WatchPage {
     async saveProgress() {
         if (!this.content || !this.video || this.video.paused) return;
 
-        const progress = Math.floor(this.video.currentTime);
-        const duration = Math.floor(this.video.duration);
+        // Not while the clock is between two sessions.
+        if (this.pendingSeek !== null) return;
+        const progress = Math.floor(this.position());
+        const duration = Math.floor(this.getEffectiveDuration());
 
         if (isNaN(progress) || isNaN(duration) || duration <= 0) return;
 

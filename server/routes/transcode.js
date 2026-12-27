@@ -97,6 +97,7 @@ router.post('/session', async (req, res) => {
         res.json({
             sessionId: session.id,
             playlistUrl: `/api/transcode/${session.id}/stream.m3u8`,
+            seekOffset: session.options.seekOffset || 0,
             status: session.status
         });
 
