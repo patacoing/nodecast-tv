@@ -45,6 +45,7 @@ function make(content) {
             playHls(url) { record('playHls', url); }
             setVolumeFromStorage() { }
             applyProbeInfo() { }
+            canPlayVideo(c) { return c === 'h264'; }
             stop() { record('stop'); }
             showLoading(on) { record('showLoading', on); }
         };
@@ -78,7 +79,7 @@ describe('loading a film with auto transcode on', () => {
         const body = lift('loadVideo');
         const called = [...new Set([...body.matchAll(/this\.([a-zA-Z_]+)\(/g)]
             .map(m => m[1]))].sort();
-        assert.deepEqual(called, ['applyProbeInfo', 'playHls', 'setVolumeFromStorage',
+        assert.deepEqual(called, ['applyProbeInfo', 'canPlayVideo', 'playHls', 'setVolumeFromStorage',
             'showLoading', 'startTranscodeSession', 'stop', 'updateTranscodeStatus']);
     });
 
@@ -140,7 +141,7 @@ describe('keeping time across a session', () => {
         posted = []; timers = [];
         const Stub = new Function('window', 'console', 'setTimeout', 'clearTimeout', `return class {
             ${['position', 'getEffectiveDuration', 'skip', 'seekTo', 'restartSessionAt', 'saveProgress'].map(plain).join('\n')}
-            updateProgress() { } showLoading() { }
+            updateProgress() { } showLoading() { } updateTranscodeStatus() { }
             stopTranscodeSession() { this.currentSessionId = null; }
             async startTranscodeSession(u, o) { this.started = o; this.currentSessionId = 'b';
                 this.sessionOffset = o.seekOffset; return '/api/transcode/b/stream.m3u8'; }
@@ -174,5 +175,107 @@ describe('keeping time across a session', () => {
         assert.equal(p.started.seekOffset, 5010);
         assert.equal(p.started.videoMode, 'copy');
         assert.equal(p.position(), 5010);
+    });
+});
+
+/** A server restart takes every session with it. */
+describe('coming back after the server lost the session', () => {
+    const plain = n => {
+        const start = SRC.search(new RegExp(`\\n    (async )?${n}\\(.*\\) \\{`));
+        assert.notEqual(start, -1, n);
+        return SRC.slice(start, SRC.indexOf('\n    }', start) + 6);
+    };
+    let p, timers, plays, status, hls, answer;
+    beforeEach(() => {
+        timers = []; plays = 0; status = []; answer = () => ({ ok: true });
+        class Hls {
+            constructor() { this.h = {}; hls = this; }
+            loadSource(u) { this.url = u; } attachMedia() { }
+            on(e, f) { this.h[e] = f; }
+            destroy() { p.video.currentTime = 0; p.video.readyState = 0; }
+        }
+        Hls.Events = { ERROR: 'e', MANIFEST_PARSED: 'm' };
+        Hls.ErrorTypes = { NETWORK_ERROR: 'networkError' };
+        const fetch = async (u, o) => ({
+            ...answer(), json: async () => ({ sessionId: 'n', playlistUrl: '/api/transcode/n/stream.m3u8',
+                seekOffset: JSON.parse(o.body).seekOffset })
+        });
+        p = new (new Function('Hls', 'fetch', 'console', 'setTimeout', 'clearTimeout', `return class {
+            ${['position', 'recoverSession', 'playHls', 'restartSessionAt', 'startTranscodeSession'].map(plain).join('\n')}
+            stopTranscodeSession() { this.currentSessionId = null; }
+            showLoading() { } hideLoading() { } updateCaptionsTracks() { }
+            updateTranscodeStatus(m) { this.status = m; }
+        };`)(Hls, fetch, { log() { }, warn() { }, error() { } },
+            (f, ms) => { timers.push({ f, ms }); return timers.length; }, () => { }))();
+        Object.assign(p, {
+            app: { currentPage: 'watch' }, currentUrl: 'u', sessionOptions: { videoMode: 'copy' },
+            sessionOffset: 1000, pendingSeek: null, recoveries: 0, recoveredAt: 0, resumeTime: 0,
+            video: { currentTime: 400, readyState: 4, paused: false, play: async () => { plays++; } }
+        });
+        p.playHls('/api/transcode/old/stream.m3u8');
+    });
+    const lose = () => hls.h.e('e', { fatal: true, type: 'networkError' });
+
+    it('starts again where the viewer was, and plays', async () => {
+        lose();
+        assert.equal(p.status, 'reconnecting');
+        assert.equal(p.position(), 1400);
+        await timers[0].f();
+        assert.equal(hls.url, '/api/transcode/n/stream.m3u8');
+        assert.equal(p.position(), 1400);
+        hls.h.m();
+        assert.equal(plays, 1);
+    });
+
+    it('stays paused for a viewer who had paused', async () => {
+        p.video.paused = true;
+        lose();
+        await timers[0].f();
+        hls.h.m();
+        assert.equal(plays, 0);
+    });
+
+    it('keeps trying while the server is down, at the same place, then says so', async () => {
+        answer = () => ({ ok: false });
+        lose();
+        for (let i = 0; i < 5; i++) await timers[i].f();
+        assert.deepEqual(timers.map(t => t.ms), [1000, 2000, 4000, 8000, 15000]);
+        assert.equal(p.sessionOptions.seekOffset, 1400);
+        assert.equal(p.status, 'silent');
+    });
+
+    it('does not start a film for a viewer who left', () => {
+        p.app.currentPage = 'movies';
+        p.playHls(null);
+        assert.equal(timers.length, 0);
+    });
+
+    it('leaves alone a session replaced by a stop during the wait', async () => {
+        lose();
+        const before = hls;
+        p.pendingSeek = null;               // what stop() does
+        await timers[0].f();
+        assert.equal(hls, before);
+        assert.equal(p.currentSessionId, null);
+    });
+});
+
+describe('passing the picture through when the device decodes it', () => {
+    const can = (codec, supported) => {
+        const start = SRC.indexOf('\n    canPlayVideo(');
+        const body = SRC.slice(start, SRC.indexOf('\n    }', start) + 6);
+        const C = new Function('window', `return class { ${body} };`)(
+            { MediaSource: { isTypeSupported: t => supported.some(x => t.includes(x)) } });
+        return new C().canPlayVideo(codec);
+    };
+    it('copies HEVC only where it is decoded, 10-bit included', () => {
+        assert.equal(can('hevc', ['hvc1.1', 'hvc1.2']), true);
+        assert.equal(can('hevc', ['hvc1.1']), false);
+        assert.equal(can('hevc', []), false);
+    });
+    it('copies h264 everywhere and nothing unknown', () => {
+        assert.equal(can('h264', []), true);
+        assert.equal(can('mpeg2video', ['hvc1']), false);
+        assert.equal(can(undefined, ['hvc1']), false);
     });
 });

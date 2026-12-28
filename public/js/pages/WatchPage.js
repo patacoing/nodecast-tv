@@ -105,6 +105,10 @@ class WatchPage {
         this.pendingSeek = null;
         this.seekTimer = null;
 
+        // Tries spent on a lost session, and where the last one was lost
+        this.recoveries = 0;
+        this.recoveredAt = 0;
+
         this.init();
     }
 
@@ -365,7 +369,22 @@ class WatchPage {
     }
 
     /**
-     * Start a HLS transcode session
+     * Whether this device decodes the codec itself, so that the server can
+     * pass the picture through. Re-encoding a 1080p HEVC film is more than
+     * the server manages in time, and a Fire TV plays HEVC in hardware.
+     */
+    canPlayVideo(codec) {
+        const name = String(codec || '').toLowerCase();
+        if (name.includes('h264')) return true;
+        if (!/hevc|h265/.test(name)) return false;
+        // Main and Main 10: the probe does not say which one it is
+        return ['hvc1.1.6.L120.90', 'hvc1.2.4.L120.90'].every(c =>
+            !!window.MediaSource?.isTypeSupported?.(`video/mp4; codecs="${c}"`));
+    }
+
+    /**
+     * Start a HLS transcode session. Null when the server did not start one,
+     * which playHls takes as a session to recover.
      */
     async startTranscodeSession(url, options = {}) {
         this.sessionOffset = 0;
@@ -388,8 +407,7 @@ class WatchPage {
             return session.playlistUrl;
         } catch (err) {
             console.error('[WatchPage] Session start failed:', err);
-            // Fallback to direct transcode if session fails
-            return `/api/transcode?url=${encodeURIComponent(url)}`;
+            return null;
         }
     }
 
@@ -401,7 +419,7 @@ class WatchPage {
             console.log('[WatchPage] Stopping transcode session:', this.currentSessionId);
             try {
                 // Fire and forget cleanup
-                fetch(`/api/transcode/${this.currentSessionId}`, { method: 'DELETE' });
+                fetch(`/api/transcode/${this.currentSessionId}`, { method: 'DELETE' }).catch(() => { });
             } catch (err) {
                 console.error('Failed to stop session:', err);
             }
@@ -460,6 +478,7 @@ class WatchPage {
         // Stop any existing playback
         this.stop();
         this.probeDuration = null;
+        this.recoveries = 0;
 
         // Show loading spinner
         this.showLoading();
@@ -518,9 +537,9 @@ class WatchPage {
                 if (info.needsTranscode || settings.upscaleEnabled) {
                     console.log(`[WatchPage] Auto: Using HLS transcode session (${settings.upscaleEnabled ? 'Upscaling' : 'Incompatible audio/video'})`);
 
-                    // Heuristic: If video is h264/compat, copy video. Usage: Audio fix. 
+                    // Heuristic: If this device decodes the video, copy it. Usage: Audio fix.
                     // BUT: If upscaling is enabled, we MUST encode.
-                    const videoMode = (info.video && info.video.includes('h264') && !settings.upscaleEnabled) ? 'copy' : 'encode';
+                    const videoMode = (this.canPlayVideo(info.video) && !settings.upscaleEnabled) ? 'copy' : 'encode';
                     const statusText = videoMode === 'copy' ? 'Transcoding (Audio)' : (settings.upscaleEnabled ? 'Upscaling' : 'Transcoding (Video)');
                     const statusMode = settings.upscaleEnabled ? 'upscaling' : 'transcoding';
 
@@ -638,11 +657,47 @@ class WatchPage {
     }
 
     /**
+     * Start the session again where the viewer was, after the server lost it
+     * or never started it: a server restart takes every session with it, and
+     * the player would otherwise sit on its spinner for ever.
+     */
+    recoverSession(target, autoplay) {
+        // A film that moved on since the last loss gets a fresh set of tries
+        if (Math.abs(target - this.recoveredAt) > 30) this.recoveries = 0;
+        this.recoveredAt = target;
+
+        const delay = [1, 2, 4, 8, 15][this.recoveries++];
+        clearTimeout(this.seekTimer);
+        if (!delay) {
+            console.error('[WatchPage] Giving up on the session');
+            this.pendingSeek = null;
+            this.recoveries = 0;
+            this.hideLoading();
+            this.updateTranscodeStatus('silent', 'Playback failed. Go back and try again.');
+            return;
+        }
+
+        console.warn(`[WatchPage] Session lost at ${Math.round(target)}s, retrying in ${delay}s`);
+        this.pendingSeek = target;
+        this.showLoading();
+        this.updateTranscodeStatus('reconnecting', 'Reconnecting...');
+        this.seekTimer = setTimeout(() => this.restartSessionAt(target, autoplay), delay * 1000);
+    }
+
+    /**
      * Play HLS stream using Hls.js
      */
-    playHls(url) {
+    playHls(url, autoplay = true) {
         if (this.hls) {
             this.hls.destroy();
+            this.hls = null;
+        }
+
+        if (!url) {
+            // The viewer may have left while the server was failing to start
+            if (this.app?.currentPage !== 'watch') return;
+            this.recoverSession(this.sessionOptions?.seekOffset || 0, autoplay);
+            return;
         }
 
         this.hls = new Hls({
@@ -670,6 +725,7 @@ class WatchPage {
         });
 
         this.hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (!autoplay) return this.hideLoading();
             this.video.play().catch(e => {
                 if (e.name !== 'AbortError') console.error('[WatchPage] Autoplay error:', e);
             });
@@ -683,6 +739,14 @@ class WatchPage {
                 if (!url.startsWith('/api/') && (data.type === Hls.ErrorTypes.NETWORK_ERROR)) {
                     console.log('[WatchPage] Retrying via proxy...');
                     this.playHls(`/api/proxy/stream?url=${encodeURIComponent(this.currentUrl)}`);
+                } else if (url.startsWith('/api/transcode/') && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                    // Read both before destroy() empties the element. One
+                    // that never got a picture is paused without being asked.
+                    const target = this.position();
+                    const resume = this.video.readyState > 0 ? !this.video.paused : autoplay;
+                    this.hls.destroy();
+                    this.hls = null;
+                    this.recoverSession(target, resume);
                 } else {
                     this.hls.destroy();
                 }
@@ -793,7 +857,7 @@ class WatchPage {
         this.seekTimer = setTimeout(() => this.restartSessionAt(target), 600);
     }
 
-    async restartSessionAt(target) {
+    async restartSessionAt(target, autoplay = true) {
         const url = this.currentUrl;
         console.log(`[WatchPage] Restarting the session at ${Math.round(target)}s`);
         this.showLoading();
@@ -808,8 +872,13 @@ class WatchPage {
             this.stopTranscodeSession();
             return;
         }
-        this.playHls(playlistUrl);
+        // Cleared first: a session that failed to start sets it again
         this.pendingSeek = null;
+        if (playlistUrl) {
+            this.updateTranscodeStatus('transcoding',
+                this.sessionOptions.videoMode === 'copy' ? 'Transcoding (Audio)' : 'Transcoding (Video)');
+        }
+        this.playHls(playlistUrl, autoplay);
     }
 
     toggleMute() {
